@@ -621,7 +621,9 @@ flush_pending_updates = function(reason, opts)
         if results and #results > 0 then
             local count = 0
             for _, result in ipairs(results) do
-                count = count + (tonumber(result.count) or 0)
+                if result.success == true then
+                    count = count + (tonumber(result.count) or 0)
+                end
             end
             mp.msg.info(string.format("Batch synced episodes: %d", count))
         end

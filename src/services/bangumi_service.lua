@@ -7,6 +7,10 @@ local storage_gate = require "src.core.storage_gate"
 local M = {}
 
 local pending_episode_ids = {}
+-- [storage_key][subject_id] = runner
+-- runner.active 为 true 时，同一 storage_key + subject_id 同时最多只有一个批量请求在途。
+-- runner.waiters 保存请求在途期间新到的 flush 触发，待当前批次结束后再合并处理。
+local subject_runners = {}
 
 local function is_auto_complete_enabled()
   return config.options and config.options.enable_auto_complete == true
@@ -171,6 +175,132 @@ local function count_pending(set)
   return count
 end
 
+local function cleanup_empty_pending()
+  for storage_key, subjects in pairs(pending_episode_ids) do
+    for subject_id, set in pairs(subjects) do
+      if not next(set) then subjects[subject_id] = nil end
+    end
+    if not next(subjects) then pending_episode_ids[storage_key] = nil end
+  end
+end
+
+local function sorted_pending_ids(set)
+  local ids = {}
+  for episode_id in pairs(set or {}) do ids[#ids + 1] = episode_id end
+  table.sort(ids)
+  return ids
+end
+
+local function round_options(triggers, subject_id)
+  local detach = false
+  local collection_status, subject_eps
+  for _, trigger in ipairs(triggers) do
+    local opts = trigger.opts or {}
+    if opts.detach == true then detach = true end
+    if collection_status == nil and subject_eps == nil
+        and (opts.collection_status ~= nil or opts.subject_eps ~= nil)
+        and (opts.subject_id == nil or tonumber(opts.subject_id) == tonumber(subject_id)) then
+      collection_status, subject_eps = opts.collection_status, opts.subject_eps
+    end
+  end
+  if is_auto_complete_enabled() then detach = false end
+  return detach, collection_status, subject_eps
+end
+
+-- 同一番剧的批量请求串行化：一次只发一个 PATCH；成功时仅移除本次发送的 episode id，
+-- 在途期间又入队的集数保留到下一轮，避免整组清空造成丢集数或重复提交。
+local function start_subject_round(storage_key, subject_id, runner, triggers)
+  local subjects = pending_episode_ids[storage_key]
+  local set = subjects and subjects[subject_id]
+  local ids = sorted_pending_ids(set)
+
+  local detach, collection_status, subject_eps = round_options(triggers, subject_id)
+
+  local finalized = false
+  local function finish_round(result)
+    if finalized then return end
+    finalized = true
+    -- 先通知本轮回调；期间新入队的 flush 只会追加到 runner.waiters，不会另起并发请求。
+    local current_triggers = triggers
+    while true do
+      for _, trigger in ipairs(current_triggers) do trigger.callback(result) end
+      local waiters = runner.waiters
+      runner.waiters = {}
+      if #waiters == 0 then break end
+      local pending_set = pending_episode_ids[storage_key]
+        and pending_episode_ids[storage_key][subject_id]
+      if pending_set and next(pending_set) then
+        start_subject_round(storage_key, subject_id, runner, waiters)
+        return
+      end
+      -- 请求在途期间没有新集数：等待中的调用直接复用本轮结果。
+      current_triggers = waiters
+    end
+    runner.active = false
+    local group = subject_runners[storage_key]
+    if group and group[subject_id] == runner then
+      group[subject_id] = nil
+      if not next(group) then subject_runners[storage_key] = nil end
+    end
+    cleanup_empty_pending()
+  end
+
+  bangumi_api.update_episodes_status(subject_id, ids, 2, {
+    detach = detach,
+    callback = function(res)
+      local detached_ok = res and res.detached == true
+      local succeeded = detached_ok or response_succeeded(res)
+      if succeeded then
+        local pending_set = pending_episode_ids[storage_key]
+          and pending_episode_ids[storage_key][subject_id]
+        if pending_set then
+          -- 只移除本次请求真正提交的 id；回调在途期间新入队的集数不受影响。
+          for _, episode_id in ipairs(ids) do pending_set[episode_id] = nil end
+        end
+      else
+        mp.msg.error("Batch update episode status failed:", storage_key, subject_id)
+      end
+
+      local result = {
+        storage_key = storage_key,
+        subject_id = subject_id,
+        count = #ids,
+        success = succeeded,
+        detached = detached_ok,
+        collection_completed = false,
+      }
+      if succeeded and not detached_ok then
+        maybe_complete_subject(subject_id, collection_status, subject_eps, function(completed)
+          result.collection_completed = completed == true
+          finish_round(result)
+        end)
+      else
+        finish_round(result)
+      end
+    end,
+  })
+end
+
+local function enqueue_subject_trigger(storage_key, subject_id, opts, callback)
+  local group = subject_runners[storage_key]
+  if not group then
+    group = {}
+    subject_runners[storage_key] = group
+  end
+  local runner = group[subject_id]
+  if not runner then
+    runner = { active = false, waiters = {} }
+    group[subject_id] = runner
+  end
+  local trigger = { opts = opts, callback = callback }
+  if runner.active then
+    runner.waiters[#runner.waiters + 1] = trigger
+    return
+  end
+  runner.active = true
+  start_subject_round(storage_key, subject_id, runner, { trigger })
+end
+
 local function queue_pending_episode(storage_config, subject_id, episode_id, opts, collection_status, subject_eps, callback)
     if not subject_id or not episode_id then callback({queued = false, queued_count = 0, threshold = 0}) return end
     local storage_key = (storage_config and storage_config.key) or "storage1"
@@ -186,11 +316,18 @@ local function queue_pending_episode(storage_config, subject_id, episode_id, opt
             collection_status = collection_status,
             subject_eps = subject_eps,
         }, function(results)
-            local flushed = results and #results > 0
+            local flushed, failed = false, false
+            for _, result in ipairs(results or {}) do
+                if result.success == true then
+                    flushed = true
+                else
+                    failed = true
+                end
+            end
             callback({
                 queued = true, queued_count = count, threshold = threshold,
-                flushed = flushed, flush_failed = not flushed, flush_results = results,
-                collection_completed = flushed and results[1].collection_completed == true,
+                flushed = flushed, flush_failed = failed, flush_results = results,
+                collection_completed = flushed and not failed and results[1].collection_completed == true,
             })
         end)
         return
@@ -202,69 +339,35 @@ function M.flush_pending(opts, callback)
     opts = opts or {}
     local done = callback or function() end
     if not is_auto_mark_enabled(opts) and opts.force ~= true then done({}) return end
-    local jobs = {}
+    local targets = {}
     for storage_key, subjects in pairs(pending_episode_ids) do
         if not opts.storage_key or opts.storage_key == storage_key then
             for subject_id, set in pairs(subjects) do
-                if not opts.subject_id or tonumber(opts.subject_id) == tonumber(subject_id) then
-                    local ids = {}
-                    for episode_id in pairs(set) do ids[#ids + 1] = episode_id end
-                    if #ids > 0 then
-                        table.sort(ids)
-                        jobs[#jobs + 1] = {
-                            storage_key = storage_key, subject_id = subject_id, ids = ids,
-                            detach = is_auto_complete_enabled() and false or (opts.detach == true),
-                        }
-                    end
+                if (not opts.subject_id or tonumber(opts.subject_id) == tonumber(subject_id))
+                    and next(set) ~= nil then
+                    targets[#targets + 1] = { storage_key = storage_key, subject_id = subject_id }
                 end
             end
         end
     end
-    local function cleanup()
-        for storage_key, subjects in pairs(pending_episode_ids) do
-            if not opts.storage_key or opts.storage_key == storage_key then
-                if not next(subjects) then pending_episode_ids[storage_key] = nil end
-            end
-        end
+    cleanup_empty_pending()
+    if #targets == 0 then done({}) return end
+
+    local results, remaining = {}, #targets
+    local finished = false
+    local function finish_flush()
+        if finished then return end
+        finished = true
+        cleanup_empty_pending()
+        done(results)
     end
-    if #jobs == 0 then cleanup() done({}) return end
-    local results, remaining = {}, #jobs
-    local function step()
-        if remaining == 0 then cleanup() done(results) return end
-        local job = table.remove(jobs, 1)
-        bangumi_api.update_episodes_status(job.subject_id, job.ids, 2, {
-            detach = job.detach,
-            callback = function(res)
-                remaining = remaining - 1
-                local detached_ok = res and res.detached == true
-                local succeeded = detached_ok or response_succeeded(res)
-                if not succeeded then
-                    mp.msg.error("Batch update episode status failed:", job.storage_key, job.subject_id)
-                else
-                    if pending_episode_ids[job.storage_key] then
-                        pending_episode_ids[job.storage_key][job.subject_id] = nil
-                    end
-                end
-                local on_done = function(completed)
-                    results[#results + 1] = {
-                        storage_key = job.storage_key, subject_id = job.subject_id,
-                        count = #job.ids, collection_completed = completed == true,
-                    }
-                    step()
-                end
-                if succeeded and not detached_ok then
-                    local cs, seps
-                    if tonumber(opts.subject_id) == tonumber(job.subject_id) then
-                        cs, seps = opts.collection_status, opts.subject_eps
-                    end
-                    maybe_complete_subject(job.subject_id, cs, seps, on_done)
-                else
-                    on_done(false)
-                end
-            end,
-        })
+    for _, target in ipairs(targets) do
+        enqueue_subject_trigger(target.storage_key, target.subject_id, opts, function(result)
+            if result then results[#results + 1] = result end
+            remaining = remaining - 1
+            if remaining == 0 then finish_flush() end
+        end)
     end
-    step()
 end
 
 -- 标记番剧收藏为在看：callback(result)；失败 result.error
