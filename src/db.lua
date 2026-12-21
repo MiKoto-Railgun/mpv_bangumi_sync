@@ -127,8 +127,12 @@ local function load_db()
 end
 
 -- 保存数据库
-local function save_db()
-    return json_store.write(DB_PATH, db_data)   -- 默认 atomic=true
+local function save_db(db)
+    local ok = json_store.write(DB_PATH, db)   -- 默认 atomic=true
+    if not ok then
+        mp.msg.error("保存数据库失败: " .. tostring(DB_PATH))
+    end
+    return ok
 end
 
 -- 获取记录
@@ -204,8 +208,7 @@ function M.set_bgm_id(path, id_)
   end
   folder.bgm_id = id_
   folder.last_seen = os.time()
-  save_db(db)
-  return true
+  return save_db(db)
 end
 
 -- 设置dandanplay_id
@@ -223,8 +226,7 @@ function M.set_dandanplay_id(path, id_)
   entry.dandanplay_id = id_
   folder.last_seen = os.time()
   update_folder_anime_id(folder)
-  save_db(db)
-  return true
+  return save_db(db)
 end
 
 -- 获取自动加载源
@@ -273,8 +275,7 @@ function M.set_manual_selection(path_or_dir, anime_id)
     folder.anime_id = anime_id
   end
   folder.last_seen = os.time()
-  save_db(db)
-  return true
+  return save_db(db)
 end
 
 function M.set_manual_bgm_id(path_or_dir, bgm_id)
@@ -297,8 +298,7 @@ function M.set_manual_bgm_id(path_or_dir, bgm_id)
     ensure_entry(folder, filename, normalized_path)
   end
 
-  save_db(db)
-  return true
+  return save_db(db)
 end
 
 -- 获取剧集信息
